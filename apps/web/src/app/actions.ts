@@ -1,5 +1,6 @@
 "use server";
 
+import { headers } from "next/headers";
 import { revalidatePath } from "next/cache";
 import {
   TaskCreateSchema,
@@ -12,13 +13,31 @@ import {
   type TaskStatus,
 } from "@repo/shared";
 
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/+$/, "") ||
-  "http://127.0.0.1:8000";
-
 export interface ActionResult {
   ok: boolean;
   error?: string;
+}
+
+async function getInternalApiBaseUrl(): Promise<string> {
+  if (process.env.NEXT_PUBLIC_API_URL) {
+    return process.env.NEXT_PUBLIC_API_URL.replace(/\/+$/, "");
+  }
+
+  const hdrs = await headers();
+  const host =
+    hdrs.get("x-forwarded-host") ||
+    hdrs.get("host") ||
+    process.env.VERCEL_URL ||
+    "127.0.0.1:3000";
+
+  const cleanHost = host.replace(/^https?:\/\//, "");
+  const proto =
+    hdrs.get("x-forwarded-proto") ||
+    (cleanHost.startsWith("localhost") || cleanHost.startsWith("127.0.0.1")
+      ? "http"
+      : "https");
+
+  return `${proto}://${cleanHost}`;
 }
 
 async function extractErrorDetail(response: Response): Promise<string> {
@@ -44,7 +63,8 @@ async function extractErrorDetail(response: Response): Promise<string> {
 
 export async function listTasksAction(): Promise<TaskListResponse> {
   try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/tasks`, {
+    const baseUrl = await getInternalApiBaseUrl();
+    const response = await fetch(`${baseUrl}/api/tasks`, {
       cache: "no-store",
     });
 
@@ -89,7 +109,8 @@ export async function createTaskAction(formData: FormData): Promise<ActionResult
   }
 
   try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/tasks`, {
+    const baseUrl = await getInternalApiBaseUrl();
+    const response = await fetch(`${baseUrl}/api/tasks`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -137,7 +158,8 @@ export async function updateTaskStatusAction(
   }
 
   try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/tasks/${taskId}`, {
+    const baseUrl = await getInternalApiBaseUrl();
+    const response = await fetch(`${baseUrl}/api/tasks/${taskId}`, {
       method: "PATCH",
       headers: {
         "Content-Type": "application/json",
@@ -177,7 +199,8 @@ export async function updateTaskStatusAction(
 
 export async function deleteTaskAction(taskId: string): Promise<ActionResult> {
   try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/tasks/${taskId}`, {
+    const baseUrl = await getInternalApiBaseUrl();
+    const response = await fetch(`${baseUrl}/api/tasks/${taskId}`, {
       method: "DELETE",
       cache: "no-store",
     });
