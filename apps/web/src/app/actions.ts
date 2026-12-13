@@ -1,85 +1,62 @@
 "use server";
 
-import { headers } from "next/headers";
 import { revalidatePath } from "next/cache";
 import {
   TaskCreateSchema,
-  TaskListResponseSchema,
-  TaskResponseSchema,
   TaskUpdateSchema,
   type TaskListResponse,
   type TaskPriority,
   type TaskResponse,
   type TaskStatus,
 } from "@repo/shared";
+import { ensureTasksTable, getPool } from "@/lib/db";
 
 export interface ActionResult {
   ok: boolean;
   error?: string;
 }
 
-async function getInternalApiBaseUrl(): Promise<string> {
-  if (process.env.NEXT_PUBLIC_API_URL) {
-    return process.env.NEXT_PUBLIC_API_URL.replace(/\/+$/, "");
-  }
-
-  const hdrs = await headers();
-  const host =
-    hdrs.get("x-forwarded-host") ||
-    hdrs.get("host") ||
-    process.env.VERCEL_URL ||
-    "127.0.0.1:3000";
-
-  const cleanHost = host.replace(/^https?:\/\//, "");
-  const proto =
-    hdrs.get("x-forwarded-proto") ||
-    (cleanHost.startsWith("localhost") || cleanHost.startsWith("127.0.0.1")
-      ? "http"
-      : "https");
-
-  return `${proto}://${cleanHost}`;
+interface DbTaskRow {
+  id: number | string;
+  title: string;
+  description: string | null;
+  priority: TaskPriority;
+  status: TaskStatus;
+  created_at: Date | string;
+  updated_at: Date | string;
 }
 
-async function extractErrorDetail(response: Response): Promise<string> {
-  try {
-    const data = (await response.json()) as { detail?: unknown };
-    if (typeof data.detail === "string") {
-      return data.detail;
-    }
-    if (Array.isArray(data.detail)) {
-      return data.detail
-        .map((item) =>
-          typeof item === "object" && item !== null && "msg" in item
-            ? String((item as { msg: unknown }).msg)
-            : String(item),
-        )
-        .join("; ");
-    }
-  } catch {
-    // Fallback to HTTP status text
+function toIsoString(value: Date | string): string {
+  if (value instanceof Date) {
+    return value.toISOString();
   }
-  return `Request failed with status ${response.status} (${response.statusText})`;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toISOString();
+}
+
+function mapRowToTask(row: DbTaskRow): TaskResponse {
+  return {
+    id: String(row.id),
+    title: row.title,
+    description: row.description ?? null,
+    priority: row.priority,
+    status: row.status,
+    created_at: toIsoString(row.created_at),
+    updated_at: toIsoString(row.updated_at),
+  } as TaskResponse;
 }
 
 export async function listTasksAction(): Promise<TaskListResponse> {
   try {
-    const baseUrl = await getInternalApiBaseUrl();
-    const response = await fetch(`${baseUrl}/api/tasks`, {
-      cache: "no-store",
-    });
-
-    if (!response.ok) {
-      return { items: [], total: 0 };
-    }
-
-    const json: unknown = await response.json();
-    const parsed = TaskListResponseSchema.safeParse(json);
-    if (!parsed.success) {
-      return { items: [], total: 0 };
-    }
-
-    return parsed.data;
-  } catch {
+    await ensureTasksTable();
+    const pool = getPool();
+    const result = await pool.query<DbTaskRow>(
+      "SELECT id, title, description, priority, status, created_at, updated_at FROM tasks ORDER BY id DESC",
+    );
+    const items = result.rows.map(mapRowToTask);
+    return { items, total: items.length };
+  } catch (error) {
+    console.error("listTasksAction error:", error);
     return { items: [], total: 0 };
   }
 }
@@ -109,41 +86,29 @@ export async function createTaskAction(formData: FormData): Promise<ActionResult
   }
 
   try {
-    const baseUrl = await getInternalApiBaseUrl();
-    const response = await fetch(`${baseUrl}/api/tasks`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(parsedInput.data),
-      cache: "no-store",
-    });
-
-    if (!response.ok) {
-      return {
-        ok: false,
-        error: await extractErrorDetail(response),
-      };
-    }
-
-    const createdJson: unknown = await response.json();
-    const parsedResponse = TaskResponseSchema.safeParse(createdJson);
-    if (!parsedResponse.success) {
-      return {
-        ok: false,
-        error: "Backend returned an unexpected task payload.",
-      };
-    }
+    await ensureTasksTable();
+    const pool = getPool();
+    await pool.query(
+      `INSERT INTO tasks (title, description, priority, status)
+       VALUES ($1, $2, $3, $4)`,
+      [
+        parsedInput.data.title,
+        parsedInput.data.description,
+        parsedInput.data.priority,
+        parsedInput.data.status,
+      ],
+    );
 
     revalidatePath("/");
     return { ok: true };
   } catch (error) {
+    console.error("createTaskAction error:", error);
     return {
       ok: false,
       error:
         error instanceof Error
-          ? `Unable to reach API: ${error.message}`
-          : "Unable to reach API.",
+          ? `Database error: ${error.message}`
+          : "Failed to create task.",
     };
   }
 }
@@ -157,70 +122,54 @@ export async function updateTaskStatusAction(
     return { ok: false, error: "Invalid task status update." };
   }
 
+  const numericId = Number(taskId);
+  if (!Number.isInteger(numericId) || numericId <= 0) {
+    return { ok: false, error: "Invalid task ID." };
+  }
+
   try {
-    const baseUrl = await getInternalApiBaseUrl();
-    const response = await fetch(`${baseUrl}/api/tasks/${taskId}`, {
-      method: "PATCH",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(parsedUpdate.data),
-      cache: "no-store",
-    });
-
-    if (!response.ok) {
-      return {
-        ok: false,
-        error: await extractErrorDetail(response),
-      };
-    }
-
-    const updatedJson: unknown = await response.json();
-    const parsedResponse = TaskResponseSchema.safeParse(updatedJson);
-    if (!parsedResponse.success) {
-      return {
-        ok: false,
-        error: "Backend returned an invalid updated task response.",
-      };
-    }
+    await ensureTasksTable();
+    const pool = getPool();
+    await pool.query(
+      "UPDATE tasks SET status = $1, updated_at = NOW() WHERE id = $2",
+      [parsedUpdate.data.status, numericId],
+    );
 
     revalidatePath("/");
     return { ok: true };
   } catch (error) {
+    console.error("updateTaskStatusAction error:", error);
     return {
       ok: false,
       error:
         error instanceof Error
-          ? `Unable to update task: ${error.message}`
-          : "Unable to update task.",
+          ? `Failed to update task: ${error.message}`
+          : "Failed to update task.",
     };
   }
 }
 
 export async function deleteTaskAction(taskId: string): Promise<ActionResult> {
-  try {
-    const baseUrl = await getInternalApiBaseUrl();
-    const response = await fetch(`${baseUrl}/api/tasks/${taskId}`, {
-      method: "DELETE",
-      cache: "no-store",
-    });
+  const numericId = Number(taskId);
+  if (!Number.isInteger(numericId) || numericId <= 0) {
+    return { ok: false, error: "Invalid task ID." };
+  }
 
-    if (!response.ok) {
-      return {
-        ok: false,
-        error: await extractErrorDetail(response),
-      };
-    }
+  try {
+    await ensureTasksTable();
+    const pool = getPool();
+    await pool.query("DELETE FROM tasks WHERE id = $1", [numericId]);
 
     revalidatePath("/");
     return { ok: true };
   } catch (error) {
+    console.error("deleteTaskAction error:", error);
     return {
       ok: false,
       error:
         error instanceof Error
-          ? `Unable to delete task: ${error.message}`
-          : "Unable to delete task.",
+          ? `Failed to delete task: ${error.message}`
+          : "Failed to delete task.",
     };
   }
 }
