@@ -9,21 +9,17 @@ import {
   type TaskResponse,
   type TaskStatus,
 } from "@repo/shared";
-import { ensureTasksTable, getPool } from "@/lib/db";
+import {
+  deleteTaskRecord,
+  insertTaskRecord,
+  queryAllTasks,
+  updateTaskStatusRecord,
+  type FallbackTask,
+} from "@/lib/db";
 
 export interface ActionResult {
   ok: boolean;
   error?: string;
-}
-
-interface DbTaskRow {
-  id: number | string;
-  title: string;
-  description: string | null;
-  priority: TaskPriority;
-  status: TaskStatus;
-  created_at: Date | string;
-  updated_at: Date | string;
 }
 
 function toIsoString(value: Date | string): string {
@@ -34,7 +30,7 @@ function toIsoString(value: Date | string): string {
   return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toISOString();
 }
 
-function mapRowToTask(row: DbTaskRow): TaskResponse {
+function mapRowToTask(row: FallbackTask): TaskResponse {
   return {
     id: String(row.id),
     title: row.title,
@@ -48,12 +44,8 @@ function mapRowToTask(row: DbTaskRow): TaskResponse {
 
 export async function listTasksAction(): Promise<TaskListResponse> {
   try {
-    await ensureTasksTable();
-    const pool = getPool();
-    const result = await pool.query<DbTaskRow>(
-      "SELECT id, title, description, priority, status, created_at, updated_at FROM tasks ORDER BY id DESC",
-    );
-    const items = result.rows.map(mapRowToTask);
+    const rows = await queryAllTasks();
+    const items = rows.map(mapRowToTask);
     return { items, total: items.length };
   } catch (error) {
     console.error("listTasksAction error:", error);
@@ -86,18 +78,12 @@ export async function createTaskAction(formData: FormData): Promise<ActionResult
   }
 
   try {
-    await ensureTasksTable();
-    const pool = getPool();
-    await pool.query(
-      `INSERT INTO tasks (title, description, priority, status)
-       VALUES ($1, $2, $3, $4)`,
-      [
-        parsedInput.data.title,
-        parsedInput.data.description,
-        parsedInput.data.priority,
-        parsedInput.data.status,
-      ],
-    );
+    await insertTaskRecord({
+      title: parsedInput.data.title,
+      description: parsedInput.data.description ?? null,
+      priority: parsedInput.data.priority,
+      status: parsedInput.data.status,
+    });
 
     revalidatePath("/");
     return { ok: true };
@@ -107,7 +93,7 @@ export async function createTaskAction(formData: FormData): Promise<ActionResult
       ok: false,
       error:
         error instanceof Error
-          ? `Database error: ${error.message}`
+          ? `Task save error: ${error.message}`
           : "Failed to create task.",
     };
   }
@@ -128,12 +114,7 @@ export async function updateTaskStatusAction(
   }
 
   try {
-    await ensureTasksTable();
-    const pool = getPool();
-    await pool.query(
-      "UPDATE tasks SET status = $1, updated_at = NOW() WHERE id = $2",
-      [parsedUpdate.data.status, numericId],
-    );
+    await updateTaskStatusRecord(numericId, parsedUpdate.data.status ?? status);
 
     revalidatePath("/");
     return { ok: true };
@@ -156,9 +137,7 @@ export async function deleteTaskAction(taskId: string): Promise<ActionResult> {
   }
 
   try {
-    await ensureTasksTable();
-    const pool = getPool();
-    await pool.query("DELETE FROM tasks WHERE id = $1", [numericId]);
+    await deleteTaskRecord(numericId);
 
     revalidatePath("/");
     return { ok: true };
